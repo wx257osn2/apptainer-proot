@@ -182,6 +182,7 @@ jobs:
         path: |
           ./${{ matrix.image == 'ubuntu-26.04' && 'x86_64' || 'aarch64' }}.tar.zst
           ./sources-${{ matrix.image == 'ubuntu-26.04' && 'x86_64' || 'aarch64' }}.tar.zst
+        retention-days: 1
   test:
     needs: build
     strategy:
