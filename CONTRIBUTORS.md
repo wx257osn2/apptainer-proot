@@ -15,6 +15,7 @@
 - Aron Öfjörð Jóhannesson <aron1991@gmail.com>
 - Avikam Rozenfeld (avikam.roze@gmail.com)
 - Bart Oldeman <bart.oldeman@calculquebec.ca>
+- Ben Emmons <ben@ascension.us.org>
 - Benedikt Riedel <benedikt.riedel@gmail.com>
 - Bernard Li <bernardli@lbl.gov>
 - Brian Bockelman <bbockelm@cse.unl.edu>
@@ -46,6 +47,7 @@
 - Emmanuel Ferdman <emmanuelferdman@gmail.com>
 - Eng Zer Jun <engzerjun@gmail.com>
 - Eric Müller <mueller@kip.uni-heidelberg.de>
+- ExceedImanity <exceedimanity@proton.me>
 - Felix Abecassis <fabecassis@nvidia.com>
 - Filip Gorczyca <filip.gorczyca141@gmail.com>
 - Fotis Nikolaidis <nikolaidis.fotis@gmail.com>
@@ -79,6 +81,7 @@
 - Kundan Kumar <iamkundankumar28@gmail.com>
 - Linsen Zhou <i@lin.moe>
 - Lorenz Sieben <sieben@gea.mpg.de>
+- Lukáš Krupčík <lukas.krupcik@vsb.cz>
 - Luís Simas <luis.simas@cern.ch>
 - Maciej Sieczka <msieczka@sieczka.org>
 - Marcelo Magallon <marcelo@sylabs.io>

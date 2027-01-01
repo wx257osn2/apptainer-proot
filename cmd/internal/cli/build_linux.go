@@ -434,6 +434,7 @@ func runBuildLocal(ctx context.Context, cmd *cobra.Command, dst, spec string, fa
 		Platform:           *dp,
 		Reproducible:       buildArgs.reproducible,
 		Proot:              buildArgs.useProot,
+		Overlay:            buildArgs.overlay,
 	}
 	config := build.Config{
 		Dest:      dst,
@@ -478,7 +479,7 @@ func checkSections() error {
 }
 
 func isImage(spec string) bool {
-	i, err := image.Init(spec, false)
+	i, err := image.Init(spec, false, false)
 	if i != nil {
 		_ = i.File.Close()
 	}

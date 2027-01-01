@@ -62,6 +62,7 @@ var buildArgs struct {
 	useProot            bool     // Whether proot is used for fakeroot
 	remote              bool     // Remote flag(hidden, only for helpful error message)
 	reproducible        bool     // Reproducible build
+	overlay             bool     // Build an overlay-only image
 	buildVarArgs        []string // Variables passed to build procedure.
 	buildVarArgFile     string   // Variables file passed to build procedure.
 	buildArgsUnusedWarn bool     // Variables passed to build procedure to turn fatal error to warn.
@@ -378,6 +379,16 @@ var buildReproducibleFlag = cmdline.Flag{
 	EnvKeys:      []string{"REPRODUCIBLE"},
 }
 
+// --overlay
+var buildOverlayFlag = cmdline.Flag{
+	ID:           "buildOverlayFlag",
+	Value:        &buildArgs.overlay,
+	DefaultValue: false,
+	Name:         "overlay",
+	Usage:        "build an overlay-only image, containing only the files added or changed compared to the base",
+	EnvKeys:      []string{"BUILD_OVERLAY"},
+}
+
 // --build-arg
 var buildVarArgsFlag = cmdline.Flag{
 	ID:           "buildVarArgsFlag",
@@ -453,6 +464,7 @@ func init() {
 		cmdManager.RegisterFlagForCmd(&buildProotFlag, buildCmd)
 		cmdManager.RegisterFlagForCmd(&buildRemoteFlag, buildCmd)
 		cmdManager.RegisterFlagForCmd(&buildReproducibleFlag, buildCmd)
+		cmdManager.RegisterFlagForCmd(&buildOverlayFlag, buildCmd)
 
 		cmdManager.RegisterFlagForCmd(&buildVarArgsFlag, buildCmd)
 		cmdManager.RegisterFlagForCmd(&buildVarArgFileFlag, buildCmd)
@@ -482,6 +494,9 @@ func preRun(cmd *cobra.Command, args []string) {
 	}
 	spec := args[len(args)-1]
 	isDeffile := fs.IsFile(spec) && !isImage(spec)
+	if buildArgs.overlay && !isDeffile {
+		sylog.Fatalf("--overlay requires a definition file so it cannot be used with %q", spec)
+	}
 	needFakeroot := buildArgs.fakeroot || (os.Getuid() != 0 && (isDeffile || buildArgs.encrypt))
 	if needFakeroot && buildUseProot() {
 		if buildArgs.encrypt {
@@ -552,7 +567,7 @@ func checkBuildTarget(path string) error {
 
 			question := fmt.Sprintf("Build target '%s' already exists and will be deleted during the build process. Do you want to continue? [y/N] ", f.Name())
 
-			img, err := image.Init(abspath, false)
+			img, err := image.Init(abspath, false, false)
 			if err != nil {
 				if err != image.ErrUnknownFormat {
 					return fmt.Errorf("while determining '%s' format: %s", f.Name(), err)

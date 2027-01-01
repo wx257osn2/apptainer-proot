@@ -174,6 +174,10 @@ func (e *EngineOperations) PrepareConfig(starterConfig *starter.Config) error {
 	starterConfig.SetMasterPropagateMount(true)
 	starterConfig.SetNoNewPrivs(e.EngineConfig.OciConfig.Process.NoNewPrivileges)
 
+	if starterConfig.GetIsSUID() {
+		// In suid mode don't trust any CdiSpec passed in
+		e.EngineConfig.JSON.CdiSpec = specs.Spec{}
+	}
 	if len(e.EngineConfig.JSON.Devices) > 0 {
 		// Initialize the CDI Spec if devices specified
 		cdiDirs := e.EngineConfig.JSON.CdiDirs
@@ -194,11 +198,12 @@ func (e *EngineOperations) PrepareConfig(starterConfig *starter.Config) error {
 			sylog.Debugf("Adding CDI device %s", device)
 		}
 		if err := cdi.AddCdiDevices(&e.EngineConfig.JSON.CdiSpec, devices, cdiDirs); err != nil {
-			return fmt.Errorf("while setting up CDI devices: %w", err)
+			return fmt.Errorf("while adding CDI devices: %w", err)
 		}
 		// The setuid starter's RPC server is host root, so the hooks
-		// would run as root, which is why nvidia-container-cli is refused
-		// there; the device's mounts, nodes and environment still apply.
+		// would run with elevated capabilities, which is why
+		// nvidia-container-cli is refused there; the device's mounts,
+		// nodes and environment still apply.
 		if starterConfig.GetIsSUID() && e.EngineConfig.JSON.CdiSpec.Hooks != nil {
 			sylog.Warningf("Skipping the CDI device hooks in setuid mode")
 			e.EngineConfig.JSON.CdiSpec.Hooks = nil
@@ -744,6 +749,9 @@ func (e *EngineOperations) prepareContainerConfig(starterConfig *starter.Config)
 				return err
 			}
 		}
+
+		// reset mappings to prevent users from injecting their owns
+		e.EngineConfig.OciConfig.ResetLinuxIDMappings()
 
 		getIDRange := fakerootutil.GetIDRange
 
@@ -1442,23 +1450,49 @@ func (e *EngineOperations) loadOverlayImages(starterConfig *starter.Config, writ
 	images := make([]image.Image, 0)
 
 	for _, overlayImg := range e.EngineConfig.GetOverlayImage() {
-		writableOverlay := true
+		// Use CutSuffix because the overlayImg can contain a colon,
+		// for example it may include a hash with "sha256:"
+		overlayPath, readOnly := strings.CutSuffix(overlayImg, ":ro")
+		writableOverlay := !readOnly
 
-		splitted := strings.SplitN(overlayImg, ":", 2)
-		if len(splitted) == 2 {
-			if splitted[1] == "ro" {
-				writableOverlay = false
+		img, err := e.loadImage(overlayPath, writableOverlay, userNS, elevated)
+		if err != nil && !image.IsReadOnlyFilesystem(err) {
+			return nil, fmt.Errorf("failed to open overlay image %s: %s", overlayPath, err)
+		}
+		// Otherwise either err is nil or err is read-only filesystem.
+		// Note that img.Writable is always false for squashfs images.
+
+		// A SIF image can only be writable through an EXT3 overlay
+		// partition.  If its overlay partition(s) are squashfs, it can
+		// never actually be written to, so infer it to be read-only,
+		// just like a bare squashfs image.
+		sifWritablePartition := false
+		if writableOverlay && img.Type == image.SIF {
+			overlays, ovErr := img.GetOverlayPartitions()
+			if ovErr != nil {
+				return nil, fmt.Errorf("while getting overlay partitions in SIF image %s: %s", img.Path, ovErr)
+			}
+			for _, o := range overlays {
+				if o.Type == image.EXT3 {
+					sifWritablePartition = true
+					break
+				}
+			}
+			if !sifWritablePartition {
+				img.Writable = false
 			}
 		}
 
-		img, err := e.loadImage(splitted[0], writableOverlay, userNS, elevated)
-		if err != nil && !image.IsReadOnlyFilesystem(err) {
-			return nil, fmt.Errorf("failed to open overlay image %s: %s", splitted[0], err)
-		}
 		if err != nil || (writableOverlay && !img.Writable) {
 			// let's proceed with readonly filesystem and set
 			// writableOverlay to appropriate value
-			sylog.Warningf("Overlay image %s is not writable, proceeding with read-only", img.Path)
+			if img.Type == image.SQUASHFS {
+				sylog.Debugf("Inferring overlay image %s to be read-only because it is squashfs", img.Path)
+			} else if img.Type == image.SIF && !sifWritablePartition {
+				sylog.Debugf("Inferring %s to be read-only because it has no writable overlay partition", img.Path)
+			} else {
+				sylog.Warningf("Overlay image %s is not writable, proceeding with read-only", img.Path)
+			}
 			writableOverlay = false
 		}
 		img.Usage = image.OverlayUsage
@@ -1487,13 +1521,12 @@ func (e *EngineOperations) loadOverlayImages(starterConfig *starter.Config, writ
 	}
 
 	if e.EngineConfig.GetWritableTmpfs() && writableOverlayPath != "" {
-		return nil, fmt.Errorf("you can't specify --writable-tmpfs with another writable overlay image (%s)", writableOverlayPath)
+		return nil, fmt.Errorf("--writable-tmpfs conflicts with another writable overlay image (%s)", writableOverlayPath)
 	}
 
 	return images, nil
 }
 
-// loadBindImages load data bind images.
 func (e *EngineOperations) loadBindImages(starterConfig *starter.Config, userNS bool, elevated bool) ([]image.Image, error) {
 	images := make([]image.Image, 0)
 
@@ -1535,7 +1568,7 @@ func (e *EngineOperations) loadBindImages(starterConfig *starter.Config, userNS 
 func (e *EngineOperations) loadImage(path string, writable bool, userNS bool, elevated bool) (*image.Image, error) {
 	const delSuffix = " (deleted)"
 
-	imgObject, imgErr := image.Init(path, writable)
+	imgObject, imgErr := image.Init(path, writable, true)
 	// pass imgObject if not nil for overlay and read-only filesystem error.
 	// Do not remove this line
 	if imgObject == nil {

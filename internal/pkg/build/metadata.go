@@ -368,7 +368,15 @@ func addBuildLabels(labels map[string]string, b *types.Bundle) error {
 
 	// bootstrap header info, only if this build actually bootstrapped
 	if !b.Opts.Update || b.Opts.Force {
+		// A sandbox built from an overlay-only SIF is a conversion of that
+		// overlay, not a new localimage bootstrap. Keep its original bootstrap
+		// source so the overlay can still locate its base image at runtime.
+		preserveOverlaySource := b.Opts.SandboxTarget &&
+			labels["org.label-schema.usage.singularity.overlay.base-hash"] != ""
 		for key, value := range b.Recipe.Header {
+			if preserveOverlaySource && (key == "bootstrap" || key == "from") {
+				continue
+			}
 			labels["org.label-schema.usage.singularity.deffile."+key] = value
 		}
 	}
@@ -377,6 +385,12 @@ func addBuildLabels(labels map[string]string, b *types.Bundle) error {
 	if b.Opts.Tag != "" && b.Opts.Digest != "" {
 		labels["org.opencontainers.image.base.name"] = b.Opts.Tag
 		labels["org.opencontainers.image.base.digest"] = b.Opts.Digest
+	}
+
+	// Overlay base hash
+	if b.Opts.Overlay && b.Opts.OverlayBaseHashes[0] != "" {
+		labels["org.label-schema.usage.singularity.overlay.base-hash"] = b.Opts.OverlayBaseHashes[0]
+		labels["org.label-schema.usage.singularity.overlay.base-image-hash"] = b.Opts.OverlayBaseHashes[1]
 	}
 
 	// Architecture of build

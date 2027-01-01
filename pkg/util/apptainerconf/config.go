@@ -256,7 +256,7 @@ mount devpts = {{ if eq .MountDevPts true }}yes{{ else }}no{{ end }}
 # MOUNT HOME: [BOOL]
 # DEFAULT: yes
 # Should we automatically determine the calling user's home directory and
-# attempt to mount it's base path into the container? If the --contain option
+# attempt to mount its base path into the container? If the --contain option
 # is used, the home directory will be created within the session directory or
 # can be overridden with the APPTAINER_HOME or APPTAINER_WORKDIR
 # environment variables (or their corresponding command line options).
@@ -562,6 +562,10 @@ always use rocm = {{ if eq .AlwaysUseRocm true }}yes{{ else }}no{{ end }}
 # The directories holding the 32-bit libraries used by --compat32 are listed
 # alongside the 64-bit ones; libraries are picked by architecture, not by the
 # directory they are found in.
+# The modules and the non-library files named in nvliblist.conf are looked for
+# relative to these directories as well: a module next to each of them, and a
+# file under the prefix above them, so that /usr/share/x is found as
+# <prefix>/share/x and /etc/x as <prefix>/etc/x, for a driver installed there.
 #gpu library path = /run/opengl-driver/lib, /run/opengl-driver-32/lib
 {{ range $index, $path := .GpuLibraryPath }}
 {{- if eq $index 0 }}gpu library path = {{ else }}, {{ end }}{{$path}}

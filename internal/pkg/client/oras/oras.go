@@ -31,9 +31,11 @@ import (
 	"github.com/apptainer/sif/v2/pkg/sif"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	ggcr "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"golang.org/x/term"
 )
@@ -130,12 +132,12 @@ func DownloadImage(ctx context.Context, path, ref, arch string, ociAuth *authn.A
 	return nil
 }
 
-// UploadImage uploads the image specified by path and pushes it to the provided oci reference,
-// it will use credentials if supplied
-func UploadImage(ctx context.Context, path, ref, arch string, ociAuth *authn.AuthConfig, noHTTPS bool, reqAuthFile string, annotations []string) error {
-	// ensure that are uploading a SIF
+// uploadSingleImage uploads a single image and returns the image and its descriptor.
+// The annotations parameter is a slice of key=value pairs to add to the image manifest.
+func uploadSingleImage(ctx context.Context, path, ref, arch string, ociAuth *authn.AuthConfig, noHTTPS bool, reqAuthFile string, annotations []string) (ggcr.Image, *ggcr.Descriptor, error) {
+	// ensure that we are uploading a SIF
 	if err := ensureSIF(path); err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	ref = strings.TrimPrefix(ref, "oras://")
@@ -148,31 +150,17 @@ func UploadImage(ctx context.Context, path, ref, arch string, ociAuth *authn.Aut
 	}
 	ir, err := name.ParseReference(ref, opts...)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
-	annotationsMap := map[string]string{}
-	for _, annotation := range annotations {
-		key, value, found := strings.Cut(annotation, "=")
-		if !found {
-			sylog.Warningf("Value missing for %q, not setting", key)
-			continue
-		}
-		annotationsMap[key] = value
-	}
+	annotationsMap := getAnnotationsMap(annotations)
 
 	im, err := NewImageFromSIF(path, SifConfigMediaTypeV1, SifLayerMediaTypeV1, annotationsMap) // nolint:contextcheck
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
-	digest, err := im.Digest()
-	if err != nil {
-		return err
-	}
-	sylog.Infof("Digest: %s\n", digest)
-
-	platform := v1.Platform{
+	platform := ggcr.Platform{
 		Architecture: arch,
 		OS:           "linux",
 	}
@@ -184,7 +172,7 @@ func UploadImage(ctx context.Context, path, ref, arch string, ociAuth *authn.Aut
 	}
 	if term.IsTerminal(2) {
 		pb := &client.DownloadProgressBar{}
-		progChan := make(chan v1.Update, 1)
+		progChan := make(chan ggcr.Update, 1)
 		go func() {
 			var total int64
 			soFar := int64(0)
@@ -210,12 +198,126 @@ func UploadImage(ctx context.Context, path, ref, arch string, ociAuth *authn.Aut
 		}()
 		remoteOpts = append(remoteOpts, remote.WithProgress(progChan))
 	}
-	return remote.Write(ir, im, remoteOpts...)
+	err = remote.Write(ir, im, remoteOpts...)
+	if err != nil {
+		return nil, nil, err
+	}
+	desc, err := partial.Descriptor(partial.Describable(im))
+	if err != nil {
+		return nil, nil, err
+	}
+	desc.Platform = &platform
+	return im, desc, nil
+}
+
+// UploadImage uploads the image specified by path and pushes it to the provided oci reference.
+// It will use credentials if supplied.
+func UploadImage(ctx context.Context, path, ref, arch string, ociAuth *authn.AuthConfig, noHTTPS bool, reqAuthFile string, annotations []string) error {
+	im, _, err := uploadSingleImage(ctx, path, ref, arch, ociAuth, noHTTPS, reqAuthFile, annotations)
+	if err != nil {
+		return err
+	}
+
+	digest, err := im.Digest()
+	if err != nil {
+		return err
+	}
+	sylog.Infof("Digest: %s\n", digest)
+
+	return err
+}
+
+// UploadImages uploads the images specified by paths and pushes them along with an index to the provided oci reference.
+// It will use credentials if supplied.
+func UploadImages(ctx context.Context, paths []string, ref string, archs []string, ociAuth *authn.AuthConfig, noHTTPS bool, reqAuthFile string, annotations []string) error {
+	if len(paths) != len(archs) {
+		return fmt.Errorf("paths and archs must have the same length")
+	}
+
+	var base ggcr.ImageIndex = empty.Index
+	var adds []mutate.IndexAddendum
+
+	ref = strings.TrimPrefix(ref, "oras://")
+	ref = strings.TrimPrefix(ref, "//")
+
+	// Get reference to image index in the remote
+	opts := []name.Option{name.WithDefaultTag(name.DefaultTag), name.WithDefaultRegistry(name.DefaultRegistry)}
+	if noHTTPS {
+		opts = append(opts, name.Insecure)
+	}
+	ir, err := name.ParseReference(ref, opts...)
+	if err != nil {
+		return err
+	}
+
+	archSeen := map[string]bool{}
+
+	for i, path := range paths {
+		arch := archs[i]
+
+		// We don't want to overwrite same arch
+		if archSeen[arch] {
+			return fmt.Errorf("have already added arch %q to %s", arch, ref)
+		}
+		archSeen[arch] = true
+
+		// Get reference to image in the remote
+		ia, err := name.ParseReference(ir.Name()+"_"+arch, opts...)
+		if err != nil {
+			return err
+		}
+
+		im, desc, err := uploadSingleImage(ctx, path, ia.Name(), arch, ociAuth, noHTTPS, reqAuthFile, annotations)
+		if err != nil {
+			return err
+		}
+
+		digest, err := im.Digest()
+		if err != nil {
+			return err
+		}
+		sylog.Infof("Digest: %s (%s)\n", digest, arch)
+
+		adds = append(adds, mutate.IndexAddendum{
+			Add:        im,
+			Descriptor: *desc,
+		})
+	}
+
+	idx := mutate.AppendManifests(base, adds...)
+
+	digest, err := idx.Digest()
+	if err != nil {
+		return err
+	}
+	sylog.Infof("Digest: %s\n", digest)
+
+	remoteOpts := []remote.Option{
+		ociauth.AuthOptn(ociAuth, reqAuthFile),
+		remote.WithUserAgent(useragent.Value()),
+		remote.WithContext(ctx),
+	}
+
+	return remote.WriteIndex(ir, idx, remoteOpts...)
+}
+
+// getAnnotationsMap converts a slice of annotation strings to a map
+func getAnnotationsMap(annotations []string) map[string]string {
+	annotationsMap := map[string]string{}
+	for _, annotation := range annotations {
+		key, value, found := strings.Cut(annotation, "=")
+		if !found {
+			sylog.Warningf("Value missing for %q, not setting", key)
+			continue
+		}
+		annotationsMap[key] = value
+	}
+	return annotationsMap
 }
 
 // ensureSIF checks for a SIF image at filepath and returns an error if it is not, or an error is encountered
 func ensureSIF(filepath string) error {
-	img, err := image.Init(filepath, false)
+	img, err := image.Init(filepath, false, false)
 	if err != nil {
 		return fmt.Errorf("could not open image %s for verification: %s", filepath, err)
 	}
@@ -229,24 +331,24 @@ func ensureSIF(filepath string) error {
 }
 
 // RefHash returns the digest of the SIF layer of the OCI manifest for supplied ref
-func RefHash(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfig, noHTTPS bool, reqAuthFile string) (v1.Hash, error) {
+func RefHash(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfig, noHTTPS bool, reqAuthFile string) (ggcr.Hash, error) {
 	im, err := remoteImage(ctx, ref, arch, ociAuth, noHTTPS, nil, reqAuthFile)
 	if err != nil {
-		return v1.Hash{}, err
+		return ggcr.Hash{}, err
 	}
 
 	// Check manifest to ensure we have a SIF as single layer
 	manifest, err := im.Manifest()
 	if err != nil {
-		return v1.Hash{}, err
+		return ggcr.Hash{}, err
 	}
 	if len(manifest.Layers) != 1 {
-		return v1.Hash{}, fmt.Errorf("ORAS SIF image should have a single layer, found %d", len(manifest.Layers))
+		return ggcr.Hash{}, fmt.Errorf("ORAS SIF image should have a single layer, found %d", len(manifest.Layers))
 	}
 	layer := manifest.Layers[0]
 	if layer.MediaType != SifLayerMediaTypeV1 &&
 		layer.MediaType != SifLayerMediaTypeProto {
-		return v1.Hash{}, fmt.Errorf("invalid layer mediatype: %s", layer.MediaType)
+		return ggcr.Hash{}, fmt.Errorf("invalid layer mediatype: %s", layer.MediaType)
 	}
 
 	hash := layer.Digest
@@ -278,10 +380,10 @@ func RefSize(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfig, n
 	return size, nil
 }
 
-func RefDigest(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfig, noHTTPS bool, reqAuthFile string) (v1.Hash, error) {
+func RefDigest(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfig, noHTTPS bool, reqAuthFile string) (ggcr.Hash, error) {
 	im, err := remoteImage(ctx, ref, arch, ociAuth, noHTTPS, nil, reqAuthFile)
 	if err != nil {
-		return v1.Hash{}, err
+		return ggcr.Hash{}, err
 	}
 	return im.Digest()
 }
@@ -325,25 +427,25 @@ func ImageCreated(filePath string) (time.Time, error) {
 }
 
 // ImageDigest returns the digest for a file
-func ImageHash(ctx context.Context, filePath string) (v1.Hash, error) {
+func ImageHash(ctx context.Context, filePath string) (ggcr.Hash, error) {
 	st, err := os.Stat(filePath)
 	if err != nil {
-		return v1.Hash{}, err
+		return ggcr.Hash{}, err
 	}
 	file, err := os.Open(filePath)
 	if err != nil {
-		return v1.Hash{}, err
+		return ggcr.Hash{}, err
 	}
 	defer file.Close()
 
 	sha, err := sha256sum(ctx, st.Size(), file)
 	if err != nil {
-		return v1.Hash{}, err
+		return ggcr.Hash{}, err
 	}
 
-	hash, err := v1.NewHash(sha)
+	hash, err := ggcr.NewHash(sha)
 	if err != nil {
-		return v1.Hash{}, err
+		return ggcr.Hash{}, err
 	}
 
 	return hash, nil
@@ -373,7 +475,7 @@ func sha256sum(ctx context.Context, nBytes int64, r io.Reader) (result string, e
 }
 
 // remoteImage returns a v1.Image for the provided remote ref.
-func remoteImage(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfig, noHTTPS bool, rt *client.RoundTripper, reqAuthFile string) (v1.Image, error) {
+func remoteImage(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfig, noHTTPS bool, rt *client.RoundTripper, reqAuthFile string) (ggcr.Image, error) {
 	ref = strings.TrimPrefix(ref, "oras://")
 	ref = strings.TrimPrefix(ref, "//")
 
@@ -386,7 +488,7 @@ func remoteImage(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfi
 	if err != nil {
 		return nil, fmt.Errorf("invalid reference %q: %w", ref, err)
 	}
-	platform := v1.Platform{
+	platform := ggcr.Platform{
 		Architecture: arch,
 		OS:           "linux",
 	}
@@ -405,12 +507,28 @@ func remoteImage(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfi
 	return im, nil
 }
 
+// digestReference returns ref pinned to digest, preserving the reference's repository.
+func digestReference(ref string, digest ggcr.Hash, noHTTPS bool) (string, error) {
+	ref = strings.TrimPrefix(ref, "oras://")
+	ref = strings.TrimPrefix(ref, "//")
+
+	opts := []name.Option{name.WithDefaultTag(name.DefaultTag), name.WithDefaultRegistry(name.DefaultRegistry)}
+	if noHTTPS {
+		opts = append(opts, name.Insecure)
+	}
+	ir, err := name.ParseReference(ref, opts...)
+	if err != nil {
+		return "", fmt.Errorf("invalid reference %q: %w", ref, err)
+	}
+	return ir.Context().Digest(digest.String()).Name(), nil
+}
+
 // SearchRegistry searches the registry and outputs results to stdout
 func SearchRegistry(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfig, reqAuthFile string) error {
 	ref = strings.TrimPrefix(ref, "oras://")
 	ref = strings.TrimPrefix(ref, "//")
 
-	platform := v1.Platform{
+	platform := ggcr.Platform{
 		Architecture: arch,
 		OS:           "linux",
 	}
@@ -496,7 +614,7 @@ func DeleteImage(ctx context.Context, ref, arch string, ociAuth *authn.AuthConfi
 	if err != nil {
 		return fmt.Errorf("invalid reference %q: %w", ref, err)
 	}
-	platform := v1.Platform{
+	platform := ggcr.Platform{
 		Architecture: arch,
 		OS:           "linux",
 	}

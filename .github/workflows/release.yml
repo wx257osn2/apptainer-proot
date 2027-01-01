@@ -35,9 +35,9 @@ jobs:
 
         dnf install -y dnf-plugins-core epel-release
         dnf config-manager --set-enabled powertools
-        dnf install -y gcc-toolset-14-gcc make git autoconf automake libtool \
+        dnf install -y gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ make git autoconf automake libtool \
           pkgconf-pkg-config patch file findutils diffutils which curl zstd \
-          libseccomp-devel libtalloc-devel protobuf-c-devel libattr-devel \
+          libseccomp-devel libtalloc-devel protobuf-c-devel libattr-devel libarchive-devel \
           lzo-devel lz4-devel libzstd-devel xz-devel zlib-devel libuuid-devel \
           meson ninja-build patchelf
         set +u
@@ -106,6 +106,9 @@ jobs:
           echo "${NAME}: source ${NAME}.tar.gz in ${SOURCES_NAME}.tar.zst" >>"${DOC}/SOURCES"
           mkdir -p "${DOC}/${NAME}"
           find "${DIR}" -maxdepth 1 -type f \( -iname 'COPYING*' -o -iname 'LICEN[CS]E*' -o -iname 'NOTICE*' \) -exec cp -t "${DOC}/${NAME}" {} +
+          if [ -d "${DIR}LICENSES" ]; then
+            cp -t "${DOC}/${NAME}" "${DIR}"LICENSES/*
+          fi
           if [ -z "$(ls -A "${DOC}/${NAME}")" ]; then
             echo "no license file in ${DIR}" >&2
             exit 1

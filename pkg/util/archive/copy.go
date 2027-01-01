@@ -40,18 +40,28 @@ func CopyWithTar(src, dst string) error {
 		// container root user. If we are unprivileged this means setting up an ID mapping
 		// from UID/GID 0 to our host UID/GID.
 		ar.IDMapping = user.IdentityMapping{
-			// Single entry mapping of container root (0) to current uid only
+			// Map container root (0) and the current uid to the current uid only
 			UIDMaps: []user.IDMap{
 				{
 					ID:       0,
 					ParentID: int64(euid),
 					Count:    1,
 				},
+				{
+					ID:       int64(euid),
+					ParentID: int64(euid),
+					Count:    1,
+				},
 			},
-			// Single entry mapping of container root (0) to current gid only
+			// Map container root (0) and the current gid to the current gid only
 			GIDMaps: []user.IDMap{
 				{
 					ID:       0,
+					ParentID: int64(egid),
+					Count:    1,
+				},
+				{
+					ID:       int64(egid),
 					ParentID: int64(egid),
 					Count:    1,
 				},
@@ -95,18 +105,28 @@ func CopyWithTarWithRoot(src, dst, dstRoot string) error {
 		// container root user. If we are unprivileged this means setting up an ID mapping
 		// from UID/GID 0 to our host UID/GID.
 		ar.IDMapping = user.IdentityMapping{
-			// Single entry mapping of container root (0) to current uid only
+			// Map container root (0) and the current uid to the current uid only
 			UIDMaps: []user.IDMap{
 				{
 					ID:       0,
 					ParentID: int64(euid),
 					Count:    1,
 				},
+				{
+					ID:       int64(euid),
+					ParentID: int64(euid),
+					Count:    1,
+				},
 			},
-			// Single entry mapping of container root (0) to current gid only
+			// Map container root (0) and the current gid to the current gid only
 			GIDMaps: []user.IDMap{
 				{
 					ID:       0,
+					ParentID: int64(egid),
+					Count:    1,
+				},
+				{
+					ID:       int64(egid),
 					ParentID: int64(egid),
 					Count:    1,
 				},

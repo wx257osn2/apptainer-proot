@@ -198,7 +198,7 @@ func create(ctx context.Context, engine *EngineOperations, rpcOps containerOps, 
 	driver.InitImageDrivers(true, c.userNS, c.engine.EngineConfig.File, 0)
 
 	// load image driver plugins
-	callbackType := (apptainercallback.RegisterImageDriver)(nil)
+	callbackType := apptainercallback.RegisterImageDriver(nil)
 	callbacks, err := plugin.LoadCallbacks(callbackType)
 	if err != nil {
 		return fmt.Errorf("while loading plugins callbacks '%T': %s", callbackType, err)
@@ -815,6 +815,11 @@ func (c *container) mountGeneric(mnt *mount.Point, system *mount.System) (err er
 	if bindMount {
 		if !remount {
 			if _, err := os.Stat(source); os.IsNotExist(err) {
+				if mount.SkipOnError(mnt.InternalOptions) {
+					sylog.Debugf("Skipping mount of %s: source doesn't exist", source)
+					c.skippedMount = append(c.skippedMount, mnt.Destination)
+					return nil
+				}
 				return fmt.Errorf("mount source %s doesn't exist", source)
 			} else if err != nil {
 				return fmt.Errorf("while getting stat for %s: %s", source, err)
@@ -1078,6 +1083,10 @@ func (c *container) mountImage(mnt *mount.Point, system *mount.System) error {
 			}
 		case "ext3":
 			if features&image.Ext3Feature != 0 {
+				return c.mountImageDriver(params, system, c.rpcOps.Mount)
+			}
+		case "archive":
+			if features&image.ArchiveFeature != 0 {
 				return c.mountImageDriver(params, system, c.rpcOps.Mount)
 			}
 		}
@@ -1418,16 +1427,76 @@ func (c *container) addOverlayMount(system *mount.System) error {
 	return system.Points.AddPropagation(mount.SharedTag, c.session.FinalPath(), syscall.MS_UNBINDABLE)
 }
 
+func (c *container) addArchiveBindMount(system *mount.System, archivePath string, destination string, archiveSrc string, index int) error {
+	sessionDest := fmt.Sprintf("/archive-images/%d", index)
+	if err := c.session.AddDir(sessionDest); err != nil {
+		return fmt.Errorf("failed to create session directory for archive: %s", err)
+	}
+	imgDest, _ := c.session.GetPath(sessionDest)
+	umountPoints = append(umountPoints, umountPoint{imgDest, false})
+
+	absArchivePath, err := filepath.Abs(archivePath)
+	if err != nil {
+		return fmt.Errorf("while resolving archive path %s: %s", archivePath, err)
+	}
+
+	if _, err := os.Stat(absArchivePath); os.IsNotExist(err) {
+		return fmt.Errorf("archive %s does not exist", absArchivePath)
+	}
+
+	err = system.Points.AddImage(
+		mount.ImageBindTag,
+		absArchivePath,
+		imgDest,
+		"archive",
+		0,
+		0,
+		0,
+		nil,
+	)
+	if err != nil {
+		return fmt.Errorf("while adding archive mount %s: %s", absArchivePath, err)
+	}
+
+	// archive-src paths don't have a filesystem root; trim leading / if present for path construction
+	archiveSrcPath := strings.TrimPrefix(archiveSrc, "/")
+	src := filepath.Join(imgDest, archiveSrcPath)
+
+	// The archive mount is at ImageBindTag (priority 2), so we run validation
+	// after ImageBindTag but before UserbindsTag (priority 14) where the bind mount is added
+	system.RunAfterTag(mount.ImageBindTag, func(*mount.System) error {
+		if err := unix.Access(src, unix.R_OK); os.IsNotExist(err) {
+			return fmt.Errorf("%s doesn't exist in archive %s", archiveSrc, archivePath)
+		}
+		return nil
+	})
+
+	if err := system.Points.AddBind(mount.UserbindsTag, src, destination, syscall.MS_BIND); err != nil {
+		return fmt.Errorf("while adding archive bind %s -> %s: %s", src, destination, err)
+	}
+
+	return nil
+}
+
 func (c *container) addImageBindMount(system *mount.System) error {
 	nb := 0
+	archiveIndex := 0
 	imageList := c.engine.EngineConfig.GetImageList()
 
 	for _, bind := range c.engine.EngineConfig.GetBindPath() {
-		if bind.ImageSrc() == "" && bind.ID() == "" {
+		if bind.ImageSrc() == "" && bind.ID() == "" && bind.ArchiveSrc() == "" {
 			continue
 		} else if !c.engine.EngineConfig.File.UserBindControl {
 			sylog.Warningf("Ignoring image bind mount request: user bind control disabled by system administrator")
 			return nil
+		}
+
+		if bind.ArchiveSrc() != "" {
+			if err := c.addArchiveBindMount(system, bind.Source, bind.Destination, bind.ArchiveSrc(), archiveIndex); err != nil {
+				return err
+			}
+			archiveIndex++
+			continue
 		}
 
 		imagePath := bind.Source
@@ -1435,8 +1504,9 @@ func (c *container) addImageBindMount(system *mount.System) error {
 		partID := uint32(0)
 		imageSource := "/"
 
-		if src := bind.ImageSrc(); src != "" {
-			imageSource = src
+		if imageSourceRaw := bind.ImageSrc(); imageSourceRaw != "" {
+			// image-src paths don't have a filesystem root; trim leading / if present for path construction
+			imageSource = strings.TrimPrefix(imageSourceRaw, "/")
 		}
 
 		if idStr := bind.ID(); idStr != "" {
@@ -1619,6 +1689,18 @@ func (c *container) addKernelMount(system *mount.System) error {
 	}
 
 	return nil
+}
+
+// devStdLinks are the standard /dev symlinks added to a minimal /dev, along
+// with the target used when they are missing on the host.
+var devStdLinks = []struct {
+	path   string
+	target string
+}{
+	{"/dev/fd", "/proc/self/fd"},
+	{"/dev/stdin", "/proc/self/fd/0"},
+	{"/dev/stdout", "/proc/self/fd/1"},
+	{"/dev/stderr", "/proc/self/fd/2"},
 }
 
 func (c *container) addSessionDevAt(srcpath string, atpath string, system *mount.System) error {
@@ -1815,6 +1897,22 @@ func (c *container) addDevMount(system *mount.System) error {
 			}
 		}
 
+		// nvidia-container-cli stages the driver's own device nodes but no
+		// DRM node: those of the GPUs it was asked for are bound here.
+		if c.engine.EngineConfig.GetNvCCLI() {
+			visible := ""
+			for _, kv := range c.engine.EngineConfig.GetNvCCLIEnv() {
+				if value, ok := strings.CutPrefix(kv, "NVIDIA_VISIBLE_DEVICES="); ok {
+					visible = value
+				}
+			}
+			for _, dev := range gpu.NvidiaDrmDevices(visible) {
+				if err := c.addSessionDev(dev, system); err != nil {
+					return err
+				}
+			}
+		}
+
 		if c.engine.EngineConfig.GetRocm() {
 			devs, err := gpu.RocmDevices()
 			if err != nil {
@@ -1859,17 +1957,19 @@ func (c *container) addDevMount(system *mount.System) error {
 			}
 		}
 
-		if err := c.addSessionDev("/dev/fd", system); err != nil {
-			return err
-		}
-		if err := c.addSessionDev("/dev/stdin", system); err != nil {
-			return err
-		}
-		if err := c.addSessionDev("/dev/stdout", system); err != nil {
-			return err
-		}
-		if err := c.addSessionDev("/dev/stderr", system); err != nil {
-			return err
+		for _, l := range devStdLinks {
+			// hosts without udev (e.g. gokrazy) may lack these symlinks,
+			// create them directly in the session /dev in this case
+			if _, err := os.Lstat(l.path); os.IsNotExist(err) {
+				sylog.Debugf("%s not found on host, creating symlink to %s", l.path, l.target)
+				if err := c.session.AddSymlink(l.path, l.target); err != nil {
+					return fmt.Errorf("failed to create symlink %s: %s", l.path, err)
+				}
+				continue
+			}
+			if err := c.addSessionDev(l.path, system); err != nil {
+				return err
+			}
 		}
 
 		// devices could be added in addUserbindsMount so bind session dev
@@ -2035,9 +2135,10 @@ func (c *container) copyHostLocaltime(localtimePath string) error {
 		content, err := os.ReadFile(localtimePath)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("while reading host %s, err: %s", localtimePath, err)
-		}
-		if err := c.session.AddFile(filepath.Join(c.session.Layer.Dir(), localtimePath), content); err != nil {
-			return fmt.Errorf("while adding file to overlay session folder, err: %s", err)
+		} else if err == nil {
+			if err := c.session.AddFile(filepath.Join(c.session.Layer.Dir(), localtimePath), content); err != nil {
+				return fmt.Errorf("while adding file to overlay session folder, err: %s", err)
+			}
 		}
 	}
 	return nil
@@ -2227,7 +2328,7 @@ func (c *container) addUserbindsMount(system *mount.System) error {
 			continue
 		}
 		// data image bind
-		if b.ID() != "" || b.ImageSrc() != "" {
+		if b.ID() != "" || b.ImageSrc() != "" || b.ArchiveSrc() != "" {
 			continue
 		}
 
@@ -2673,18 +2774,20 @@ func (c *container) addLibsDirMount(system *mount.System, libraries []string, se
 	}
 
 	for _, lib := range libraries {
-		splits := strings.Split(lib, ":")
-		var file string
-		if len(splits) > 1 {
+		src, dst, hasDst := strings.Cut(lib, ":")
+		file := filepath.Base(src)
+		if hasDst {
 			// this can happen with a user bind (including for
 			//   the fakeroot command) to the libs directory
-			//   where the base name is desired to be changed
-			lib = splits[0]
-			file = filepath.Base(splits[1])
-		} else {
-			file = filepath.Base(lib)
+			//   where the base name is desired to be changed,
+			//   and with a module bound under a subdirectory
+			//   of it, e.g. gbm/, as it is laid out on the host
+			file = filepath.Base(dst)
+			if rel, err := filepath.Rel(containerDir, dst); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+				file = rel
+			}
 		}
-		sylog.Debugf("Add library %s to mount list", lib)
+		sylog.Debugf("Add library %s to mount list", src)
 		sessionFile := filepath.Join(sessionDir, file)
 
 		if err := c.session.AddFile(sessionFile, []byte{}); err != nil {
@@ -2693,9 +2796,9 @@ func (c *container) addLibsDirMount(system *mount.System, libraries []string, se
 
 		sessionFilePath, _ := c.session.GetPath(sessionFile)
 
-		err := system.Points.AddBind(mount.FilesTag, lib, sessionFilePath, flags)
+		err := system.Points.AddBind(mount.FilesTag, src, sessionFilePath, flags)
 		if err != nil {
-			return fmt.Errorf("unable to add %s to mount list: %s", lib, err)
+			return fmt.Errorf("unable to add %s to mount list: %s", src, err)
 		}
 
 		system.Points.AddRemount(mount.FilesTag, sessionFilePath, flags)
@@ -2837,7 +2940,11 @@ func (c *container) addResolvConfMount(system *mount.System) error {
 		if dns == "" {
 			var fi os.FileInfo
 			fi, err = os.Lstat(resolvConf)
-			if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Leave the container's own resolv.conf, if any, in place.
+				sylog.Verbosef("Skipping bind of the host's %s: no such file", resolvConf)
+				return nil
+			} else if err != nil {
 				return err
 			}
 			done := false

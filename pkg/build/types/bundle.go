@@ -41,7 +41,7 @@ import (
 	"github.com/apptainer/apptainer/pkg/util/cryptkey"
 	keyClient "github.com/apptainer/container-key-client/client"
 	"github.com/google/go-containerregistry/pkg/authn"
-	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
+	ggcr "github.com/google/go-containerregistry/pkg/v1"
 	ocitypes "go.podman.io/image/v5/types"
 	"golang.org/x/sys/unix"
 )
@@ -121,8 +121,10 @@ type Options struct {
 	Unprivilege bool
 	// Tag info (from RepoTags)
 	Tag string
-	// Digest info (from RepoDigests)
+	// Digest info (from RepoDigests, may reference multiple variants)
 	Digest string
+	// ImageDigest info (from Config.Digest, references one variant)
+	ImageDigest string
 	// Arch info (architecture)
 	Arch string
 	// Var info (variant)
@@ -132,11 +134,23 @@ type Options struct {
 	// Extra arguments for mksquashfs
 	MksquashfsArgs string
 	// Which Platform to use when retrieving images for the build
-	Platform ggcrv1.Platform
+	Platform ggcr.Platform
 	// Reproducible build
 	Reproducible bool
 	// Proot provides fakeroot with proot instead of a user namespace
 	Proot bool
+	// Overlay, when true, builds an overlay-only image: only the files
+	// added or changed compared to the base image (the `From:` bootstrap
+	// source) are included, tagged with a hash of the base image so that
+	// it can be located at runtime via `--basepath`/`APPTAINER_BASEPATH`.
+	Overlay bool
+	// OverlayBaseHashes is a 2-value array with the hash of the base
+	// manifest and the base image for overlay builds
+	OverlayBaseHashes [2]string
+	// OverlayBaseArch is the architecture of the base image for overlay
+	// builds, determined before the bundle rootfs is replaced by the
+	// overlay upper layer (which typically contains no ELF binaries).
+	OverlayBaseArch string
 }
 
 // NewEncryptedBundle creates an Encrypted Bundle environment.

@@ -7,8 +7,6 @@ For older changes see the [archived Singularity change log](https://github.com/a
 
 ## v1.6.x changes
 
-Changes since 1.5.x
-
 - Add a proot runtime which runs containers of unprivileged users without
   any namespace, under the bundled `proot` instead of the starter. It is
   used automatically when an unprivileged user namespace would be required
@@ -39,16 +37,155 @@ Changes since 1.5.x
   applied from the point of view of the container. For instance, the GNU
   tar of Ubuntu 22.04 and later failed to extract archives relative to the
   working directory.
+
+## v1.6.1 \[2026-12-15\]
+
+### Security fixes
+
+- Fix for [GHSA-52rx-ccm8-39xv](https://github.com/apptainer/apptainer/security/advisories/GHSA-52rx-ccm8-39xv)
+   (CVE not yet assigned) which is a High severity local privilege
+   escalation in setuid installations that have also set up
+   `/etc/subuid` / `/etc/subgid` mapping for fakeroot.  This
+   vulnerability has been present for many years, since Singularity 3.3.0.
+- Fix for [GHSA-8mmh-fcmf-f73r](https://github.com/apptainer/apptainer/security/advisories/GHSA-8mmh-fcmf-f73r)
+   (CVE not yet assigned) which is a High severity local privilege
+   escalation in all setuid installations of version 1.6.0.  The
+   vulnerability is in the new CDI hook support.
+
+### Other changes
+
+- Fix a regression in 1.6.0 where relative paths with wildcards in the
+  `%files` section of a definition file, such as `*.go`, failed with
+  `open : no such file or directory`, and environment variables in
+  `%files` paths expanded to empty strings.
+
+## v1.6.0 \[2026-12-01\]
+
+Changes since 1.5.5
+
+### New Features & functionality
+
+- Add an `--overlay` option to `apptainer build` that produces an image
+  containing only the files added, changed, or removed relative to a
+  base image from a `localimage`, `docker`, or `oras` bootstrap as
+  specified in a container definition file.  Hashes of the base image are
+  saved in the metadata of the overlay image for later use by the
+  `--basepath` action command option, one hash for the registry reference
+  (which can refer to multiple architectures) and another hash for the
+  specific container variant.  The default is to build a SIF
+  file with an overlay partition in it, but adding a `--sandbox` option
+  will build a sandbox.  The base image itself cannot be a sandbox
+  because a sandbox does not have a hash.
+- Add a `--basepath` action command option (and `APPTAINER_BASEPATH`
+  environment variable), a comma-separated list of paths to search for
+  the base image of an overlay image built with `apptainer build
+  --overlay`, so it can be combined with the overlay automatically at
+  run time.  If the base path is a local directory, the base image is
+  expected to be stored in a file name matching one of its hashes, optionally
+  with a hash type prefix (such as `sha256:`) and the first two
+  characters of the hash as another subdirectory.  The last path in the
+  --basepath may be an `oras://` or `docker://` reference, which is
+  combined with the image reference of the base that was recorded in the
+  overlay's metadata.  The basepath may be just the `oras` or `docker`
+  transport followed by `://` alone, or it may be a complete reference
+  such as `oras://ghcr.io/animage`.  The transport must match the
+  original one, but it may include a different registry or image name
+  that override the original reference.  To override only the registry
+  you can use `-` as the image name, for example `oras://my.host/-`, or
+  to override only the image name you can use `-.-` as the registry, for
+  examaple `oras://-.-/myimage`. If a specific version is not given, the
+  original registry hash is applied.  If the original bootstrap was `localimage`
+  then using `--basepath` is required, if the original bootstrap was
+  `oras` then the default --basepath is `oras://`, or if the original
+  bootstrap was `docker` then the default --basepath is `docker://`.
+- Add support for `apptainer build --sandbox` to use an overlay SIF as a
+  source.  It has to do the extraction using unsquashfs with an apptainer
+  fakeroot mode but cannot use the fakeroot command mode.  The result
+  is that if the definition file changes the owner or group of any files,
+  this only works with `/etc/sub[ug]id` mapping enabled.  That limitation
+  does not apply when `--sandbox` is used during the initial build of
+  an overlay from definition file.
 - Add support for building data partitions from tar files using
-  `apptainer build --data image.sif input.tar*`. Supports uncompressed (.tar) and
-  compressed (.tar.gz, .tar.xz, .tar.zst, .tar.lzo) archives, with decompression
-  done on the fly. Local files show a progress bar. Uncompressed .tar files are
-  converted to squashfs using `mksquashfs -` with the -tar flag.
-  For uncompressed archives, multiple files can be concatenated on stdin
-  (e.g., via `cat`, `zcat`, `xzcat`, `zstdcat`, or `lzop -dc`).
-- List the Fedora build dependencies explicitly instead of installing a
-  development tools group.
-- Allow building RPM packages with Fedora 45's renamed protobuf-c library.
+  `apptainer build --data image.sif input.tar*`. Supports uncompressed
+  (.tar) and compressed (.tar.gz, .tar.xz, .tar.zst, .tar.lzo) archives,
+  with decompression done on the fly. Local files show a progress bar.
+  Uncompressed .tar files are converted to squashfs using `mksquashfs -`
+  with the -tar flag.  For uncompressed archives, multiple files can be
+  concatenated on stdin (e.g., via `cat`, `zcat`, `xzcat`, `zstdcat`, or
+  `lzop -dc`).
+- Add support for mounting archive files (tar, tar.gz, etc.) using
+  `--bind` or `--mount` with `archive-src=` option, similar to mounting
+  images with `image-src=`. Archive mounts require a FUSE-based archiver
+  such as `ratarmount`, `fuse-archive`, or `archivemount` to be installed.
+  Now "archivemount-ng" is bundled with Apptainer, but you might want to
+  install "ratarmount" because it has better performance. It is not bundled
+  because it is a python program and so requires many dependencies.
+- Allow pushing multiple images with different architectures
+  (multi-arch) to an oras URI, creating an image index with all the
+  pushed arch images.
+- Add a new %{BUILDARCH} macro to the yum/dnf and zypper templates.  It
+  resolves to the architecture of the image currently being built.
+- Allow searching images from oras registries using `apptainer search`.
+  Only the images and tags are listed, descriptions are not searched.
+- Allow deleting images from oras registries using `apptainer delete`.
+  Not all registries support deleting images and manifests, though.
+- Add new `apptainer tag` command for tagging existing images in oras
+  registries, without having to push extra copies (it also works for
+  image indexes).
+- Add new the OCI labels: "org.opencontainers.image.created" and
+  "org.opencontainers.image.architecture" (optional ".variant").
+  The old deprecated labels: "org.label-schema.build-date" and
+  "org.label-schema.build-arch" are still set, for compatibility.
+- Add possibility to add description and annotations for oras,
+  when pushing images to a registry using the `push` command.
+  The --description flag sets "org.opencontainers.image.description",
+  and --annotation flag can be used multiple times with "key=value".
+- Add oras `org.opencontainers.image.created` annotation when pushing images.
+  The `org.opencontainers.image.created` label from the SIF image is used.
+- Release packages (rpm, deb) are now also built for `aarch64`
+  (`arm64`), in addition to the existing `x86_64` (`amd64`) builds.
+
+### Changed behaviors regarding Nvidia and other gpu options, including CDI
+
+- Add a new `gpu library path` option to `apptainer.conf`, giving a list of
+  directories to search for the GPU driver libraries named in
+  `nvliblist.conf` and `rocmliblist.conf` when binding them with `--nv` or
+  `--rocm`. The directories are searched ahead of the ld.so cache, and make
+  `ldconfig` optional: when it cannot be found or run, the configured
+  directories are used on their own. This allows the host GPU libraries to be
+  found on systems that keep them outside the ld.so cache, or that do not
+  ship `ldconfig` at all, such as NixOS and Guix, where previously no host
+  GPU libraries would be found at all.
+- Make `--nv` and `--nvccli` work for graphics as well as compute. The
+  driver files that a program opens by path rather than by name, the GBM
+  backend and the X server's `nvidia` modules, are now bound into the
+  container, and `GBM_BACKENDS_PATH` is set so the backend is found. With
+  `--contain`, `/dev/dri` is bound as well, since that is what a compositor
+  or an X server opens on the GPU; `--nvccli` binds the nodes of the GPUs
+  `NVIDIA_VISIBLE_DEVICES` names. A Wayland compositor or an X server in the
+  container now runs on the GPU, where before it fell back to software
+  rendering.
+- Create the NVIDIA device nodes the host is missing before binding them,
+  through the driver's own `nvidia-modprobe` helper. A headless host does
+  not create the modeset and unified memory nodes until something asks for
+  them, and a container without them cannot present through Vulkan.
+- Update `nvliblist.conf` to the driver's current file set: the GBM backend,
+  the X server modules, the newer libraries and the EGL, OpenCL and Vulkan
+  configuration files. A module that a program opens by path is listed as
+  its path relative to a library directory, such as `gbm/nvidia-drm_gbm.so`,
+  and is looked for next to every library directory. A configuration file
+  the list names is bound at its path from the host, or from under the
+  prefix of a `gpu library path` directory when the driver is installed
+  there. The obsolete `libglx.so` entry is dropped, as that name now matches
+  the X server's own module.
+- `--nvccli` now accepts `NVIDIA_DRIVER_CAPABILITIES=all`, which asks for
+  every capability and previously failed to start the container.
+- `--nvccli` binds the files `nvliblist.conf` names that
+  `nvidia-container-cli` does not stage itself, such as the EGL platform
+  libraries, the way `--nv` does. What the CLI stages is left to it.
+- Leave the driver's modules to a CDI device given with `--nv` or `--nvccli`
+  that mounts the same driver, since its hooks install them and a bind mount
+  in a symlink's place would block the hook.
 - Run the `createRuntime` and `createContainer` hooks a CDI device
   declares, after the container's mounts are in place and before the chroot,
   the way an OCI runtime does. A device that declares hooks gets
@@ -60,15 +197,6 @@ Changes since 1.5.x
   an unprivileged user namespace keeps them across the exec.
 - Keep `--device` in effect when `--nv` or `--nvccli` is also given. A device
   node that `--nv` or `--rocm` already staged is not staged again.
-- Add a new `gpu library path` option to `apptainer.conf`, giving a list of
-  directories to search for the GPU driver libraries named in
-  `nvliblist.conf` and `rocmliblist.conf` when binding them with `--nv` or
-  `--rocm`. The directories are searched ahead of the ld.so cache, and make
-  `ldconfig` optional: when it cannot be found or run, the configured
-  directories are used on their own. This allows the host GPU libraries to be
-  found on systems that keep them outside the ld.so cache, or that do not
-  ship `ldconfig` at all, such as NixOS and Guix, where previously no host
-  GPU libraries would be found at all.
 - Add a new `--compat32` flag (action and build) which, alongside `--nv` or
   `--rocm`, additionally binds the 32-bit GPU driver libraries of the
   host into `/.singularity.d/libs32` in the container, and adds that
@@ -82,40 +210,51 @@ Changes since 1.5.x
   lists several architectures of a library under the same name. Previously
   only the first listed variant was considered, so a library could be
   silently skipped if the wrong architecture happened to be listed first.
-- Update minimum go version to 1.26.5.
+- Added support for NVIDIA Tegra to `nvliblist.conf`.
+
+### Changed behaviours regarding minimal hosts
+
+- Do not fail to start containers when the host has no `/etc/localtime`.
+  The container's own `/etc/localtime`, if any, is now left in place.
+  Missing sources of `skip-on-error` bind mounts such as `/etc/hosts` are
+  also skipped instead of failing.
+- Do not fail to start containers when the host has no `/etc/resolv.conf`.
+  The container's own `/etc/resolv.conf`, if any, is left in place.
+- Skip missing host `/etc/hosts` and `/etc/resolv.conf` files when staging
+  builds, allowing OCI-to-SIF conversion on minimal hosts.
+- When the host lacks the `/dev/fd`, `/dev/stdin`, `/dev/stdout` or
+  `/dev/stderr` symlinks (e.g. hosts without udev), create them in the
+  container's minimal `/dev` instead of failing.
+- Do not fail `--fakeroot` builds when the kernel has no `binfmt_misc`
+  support (`/proc/sys/fs/binfmt_misc` is missing).
+- `apptainer inspect` of a sandbox image, and therefore `apptainer build`,
+  no longer requires a `sh` on the host. Without one, the inspection runs
+  inside the container instead.
+
+### Other changed defaults / behaviours
+
+- The `APPTAINER_TMPDIR` now defaults to /var/tmp, if /tmp is on tmpfs.
+- When `/proc` cannot be mounted in a new PID namespace while using
+  fakeroot to build an image from a definition file, use the host PID
+  namespace instead of a separate PID namespace and print an INFO
+  message.  This can happen inside unprivileged docker which by default
+  blocks mounting `/proc`.
+- Add a `sync writable extfs` directive to apptainer.conf. When enabled,
+  writable extfs image mounts use the `sync` mount option.
 - Add support for variant to more architectures, but without verification.
   The previous arm32v5, arm32v6 and arm32v7 (= "arm") are still verified.
 - Any architecture variant, if used, is also included in the platform.
   Previously it was silently being ignored on the non-ARM architectures.
 - Change from arm32v7 to "arm", just like arm64v8 is now just "arm64".
 - Remove support for the old obsolete arm32v3 and arm32v4 architectures.
-- Add new the OCI labels: "org.opencontainers.image.created" and
-  "org.opencontainers.image.architecture" (optional ".variant").
-  The old deprecated labels: "org.label-schema.build-date" and
-  "org.label-schema.build-arch" are still set, for compatibility.
-- When `/proc` cannot be mounted in a new PID namespace while using
-  fakeroot to build an image from a definition file, use the host PID
-  namespace instead of a separate PID namespace and print an INFO
-  message.  This can happen inside unprivileged docker which by default
-  blocks mounting `/proc`.
-- Add possibility to add description and annotations for oras,
-  when pushing images to a registry using the `push` command.
-  The --description flag sets "org.opencontainers.image.description",
-  and --annotation flag can be used multiple times with "key=value".
-- Add oras `org.opencontainers.image.created` annotation when pushing images.
-  The `org.opencontainers.image.created` label from the SIF image is used.
-- Allow searching images from oras registries, in addition to library.
-  Only the images and tags are listed, descriptions are not searched.
-- Allow deleting images from oras registries, in addition to library.
-  Not all registries support deleting images and manifests, though.
-- Add new `tag` command for tagging existing images in oras registries,
-  without having to push extra copies (it also works for image indexes).
+- Validate DMTCP checkpoint names as single path components, preventing
+  checkpoint operations from escaping the checkpoint directory.
+- Allow building RPM packages with Fedora 45's renamed protobuf-c library.
 - Change the implementation of extended globbing patterns in the %files
   section to use a safer method.
-- Add a `sync writable extfs` directive to apptainer.conf. When enabled,
-  writable extfs image mounts use the `sync` mount option.
-- Added support for NVIDIA Tegra to `nvliblist.conf`
-- The `APPTAINER_TMPDIR` now defaults to /var/tmp, if /tmp is on tmpfs.
+- Hide the `apptainer --build-config` option so it doesn't show up in help
+  messages.  It's only intended for internal use by the `apptainer build`
+  command.
 - Build the bundled PRoot without its optional Python extension. The
   extension was enabled automatically whenever `swig` and `python3-config`
   happened to be installed on the build host, which made the resulting
@@ -123,6 +262,44 @@ Changes since 1.5.x
   Python extension, and explicitly disabling it improves the build
   reproducibility by ensuring a `libpython` dependency does not get
   introduced based on the build host's environment.
+- Update bundled squashfuse to version 0.6.5.
+- Update bundled fuse-overlayfs to version 1.18.
+
+### Bug fixes
+
+- Prevent local SIF images from getting deleted when they are
+  used with `--disable-cache` combined with `--unsquash` or automatic
+  extraction to a temporary sandbox.
+- Fix SIF execution failing when `activated = false` in `ecl.toml` and
+  an execution group references a removed directory. ECL only works in
+  suid mode and is only effective when user namespaces are disabled.
+- Add Huawei OceanStor Pacific DPC filesystem (magic `0xFFEA36969`) to the
+  overlay incompatible filesystem list, preventing kernel panic caused by
+  kernel overlayfs operating on DPC inodes.
+- Fix `apptainer pull` from picking an empty or malformed default destination
+  filename when the source URI ends in a trailing slash, e.g.
+  `docker://sylabs.io/lolcow/` or `https://example.com/foo/`. Only
+  leading slashes were trimmed from the reference before taking its last
+  path component, so a trailing slash left an empty final component.
+- Fix random crashes of Apptainer built statically with glibc
+  (`mconfig -s`) when looking up users and groups. A statically linked
+  glibc crashes when it loads the host's NSS modules, so such builds now
+  read `/etc/passwd` and `/etc/group` directly. Users and groups that come
+  only from other sources, such as LDAP through SSSD, are not resolved by
+  name in these builds.
+
+## v1.5.5 - \[2026-10-22\]
+
+- Update minimum go to 1.26.10 in order to pick up fix to block
+  compromised emSign intermediate CA certificates.
+- Fix `apptainer pull` failing when `APPTAINER_PULLDIR` is set and the
+  destination (`--name` or positional) is an absolute path. An absolute
+  destination now takes precedence over the pull directory instead of
+  being incorrectly joined below it.
+- Fix problems in suid fakeroot mode when using subuid/subgid mappings
+  and mounting a SIF file: there were warnings about mounting /etc/passwd
+  and /etc/group, and files appeared to belong to the user rather than
+  to fake root.
 
 ## v1.5.4 - \[2026-09-22\]
 
@@ -250,6 +427,10 @@ Changes since v1.4.5
 - Add `--data` build option which creates a SIF file with a squashfs
   data partition instead of a code partition, given an existing squashfs
   file as the source.
+- Make the `--reproducible` flag apply also to building data images with
+  `--data`. Sets deterministic timestamps for squashfs images and tar
+  archives, enabling reproducible builds. For the other formats of data
+  image input, use the `SOURCE_DATE_EPOCH` environment variable.
 - If `PREPEND_LD_LIBRARY_PATH` is set in the container environment (through
   an `--env` option, an `APPTAINERENV_` prefix from the host, or in the
   container definition) then prepend that string to `:$LD_LIBRARY_PATH`.
@@ -339,10 +520,6 @@ Changes since v1.4.5
   it passes through LD_LIBRARY_PATH.  This makes it work correctly when it
   was installed with install-unprivileged.sh on a host operating system
   that's different than the one the installed binaries were built on.
-
-## v1.4.x changes
-
-Changes since 1.4.5
 
 ## v1.4.5 - \[2025-12-02\]
 

@@ -34,13 +34,16 @@ import (
 	"github.com/apptainer/apptainer/internal/pkg/runtime/engine/config/oci"
 	"github.com/apptainer/apptainer/internal/pkg/runtime/engine/config/oci/generate"
 	"github.com/apptainer/apptainer/internal/pkg/security"
+	"github.com/apptainer/apptainer/internal/pkg/util/basepath"
 	"github.com/apptainer/apptainer/internal/pkg/util/bin"
 	"github.com/apptainer/apptainer/internal/pkg/util/cdi"
 	"github.com/apptainer/apptainer/internal/pkg/util/env"
 	"github.com/apptainer/apptainer/internal/pkg/util/fs"
 	"github.com/apptainer/apptainer/internal/pkg/util/fs/squashfs"
 	"github.com/apptainer/apptainer/internal/pkg/util/gpu"
+	"github.com/apptainer/apptainer/internal/pkg/util/paths"
 	"github.com/apptainer/apptainer/internal/pkg/util/starter"
+	"github.com/apptainer/apptainer/internal/pkg/util/uri"
 	"github.com/apptainer/apptainer/internal/pkg/util/user"
 	"github.com/apptainer/apptainer/pkg/build/types"
 	imgutil "github.com/apptainer/apptainer/pkg/image"
@@ -219,6 +222,10 @@ func (l *Launcher) Exec(ctx context.Context, image string, args []string, instan
 	}
 
 	// Set image to run, or instance to join, and APPTAINER_CONTAINER/APPTAINER_NAME env vars.
+	image, err = l.resolveOverlayBase(ctx, image)
+	if err != nil {
+		sylog.Fatalf("While resolving overlay base image: %s", err)
+	}
 	if err := l.setImageOrInstance(image, instanceName); err != nil {
 		sylog.Fatalf("While setting image/instance: %s", err)
 	}
@@ -555,6 +562,109 @@ func (l *Launcher) setTargetIDs(useSuid bool) (err error) {
 	return nil
 }
 
+// resolveOverlayBase checks whether image is an overlay-only image, built
+// with `apptainer build --overlay`. If so, it uses l.cfg.BasePath to locate
+// the corresponding base image, returns the base image path to be used as
+// the primary image, and prepends the original overlay image (read-only) to
+// l.cfg.OverlayPaths so it is layered on top of the base at start up.
+//
+// If image is not an overlay-only image, it is returned unchanged.
+func (l *Launcher) resolveOverlayBase(ctx context.Context, image string) (string, error) {
+	if strings.Contains(image, "://") {
+		return image, nil
+	}
+	if l.cfg.UseBuildConfig {
+		// Since the metadata during a `apptainer build --overlay`
+		// is inserted before the %test script is run, it can fool
+		// the nested apptainer running the script.  The nested
+		// apptainer is run with the `--build-config` option, so
+		// skip looking up the base in that situation.
+		return image, nil
+	}
+
+	labels, err := imgutil.GetOverlayBaseLabels(image)
+	if err != nil {
+		return "", fmt.Errorf("while checking whether %s is an overlay image: %w", image, err)
+	}
+	hash := strings.TrimSpace(labels["org.label-schema.usage.singularity.overlay.base-hash"])
+	if hash == "" {
+		return image, nil
+	}
+	imageHash := strings.TrimSpace(labels["org.label-schema.usage.singularity.overlay.base-image-hash"])
+	if imageHash == "" {
+		imageHash = hash
+	}
+
+	if l.cfg.BasePath == "" {
+		bootstrap := strings.TrimSpace(labels["org.label-schema.usage.singularity.deffile.bootstrap"])
+		if bootstrap != "oras" && bootstrap != "docker" {
+			return "", fmt.Errorf("%s is an overlay-only image built with 'apptainer build --overlay'; "+
+				"use --basepath or the APPTAINER_BASEPATH environment variable to specify where to search "+
+				"for its base image (hash %s)", image, imageHash)
+		}
+		// default to using the same remote transport as the original
+		l.cfg.BasePath = bootstrap + "://"
+	}
+
+	paths := strings.Split(l.cfg.BasePath, ",")
+	for _, path := range paths[:len(paths)-1] {
+		if strings.HasPrefix(path, "oras://") || strings.HasPrefix(path, "docker://") {
+			return "", fmt.Errorf("remote image references are only allowed as the last --basepath entry")
+		}
+	}
+
+	lastPath := paths[len(paths)-1]
+	if l.cfg.Writable {
+		return "", fmt.Errorf("using --writable with an overlay image is not allowed")
+	}
+
+	var base string
+	isRemoteBase := strings.HasPrefix(lastPath, "oras://") || strings.HasPrefix(lastPath, "docker://")
+	localPaths := paths
+	if isRemoteBase {
+		localPaths = paths[:len(paths)-1]
+	}
+	if len(localPaths) > 0 {
+		base, err = basepath.FindBaseImage(imageHash, localPaths)
+		if err != nil {
+			base, err = basepath.FindBaseImage(hash, localPaths)
+		} else {
+			// just for the final debug message below
+			hash = imageHash
+		}
+	}
+	if err != nil && isRemoteBase || (base == "" && isRemoteBase) {
+		if l.cfg.BasePathPuller == nil {
+			return "", fmt.Errorf("remote --basepath reference %q requires an image puller", lastPath)
+		}
+		remoteRef, err := basepath.ResolveRemoteBase(lastPath, labels)
+		if err != nil {
+			return "", fmt.Errorf("while resolving remote --basepath %q: %w", lastPath, err)
+		}
+		sylog.Infof("Getting base image from %s", remoteRef)
+		base, err = l.cfg.BasePathPuller(ctx, remoteRef)
+		if err != nil {
+			return "", fmt.Errorf("while pulling remote base image %s: %w", remoteRef, err)
+		}
+	} else if err != nil {
+		return "", fmt.Errorf("while searching --basepath for the base image of %s: %w", image, err)
+	}
+	base, err = filepath.Abs(base)
+	if err != nil {
+		return "", fmt.Errorf("failed to determine absolute path for base image %s: %w", base, err)
+	}
+	sylog.Debugf("Found base image %s for overlay image %s (hash %s)", base, image, hash)
+
+	overlaySpec, err := filepath.Abs(image)
+	if err != nil {
+		return "", fmt.Errorf("failed to determine absolute path for overlay image %s: %w", image, err)
+	}
+	overlaySpec += ":ro"
+	l.cfg.OverlayPaths = append([]string{overlaySpec}, l.cfg.OverlayPaths...)
+
+	return base, nil
+}
+
 // setImageOrInstance sets the image to start, or instance and it's image to be joined.
 func (l *Launcher) setImageOrInstance(image string, name string) error {
 	if strings.HasPrefix(image, "instance://") {
@@ -623,7 +733,7 @@ func (l *Launcher) setImageOrInstance(image string, name string) error {
 // Allows us to fail fast if required key material is not available / usable.
 func (l *Launcher) checkEncryptionKey() error {
 	sylog.Debugf("Checking for encrypted system partition")
-	img, err := imgutil.Init(l.engineConfig.GetImage(), false)
+	img, err := imgutil.Init(l.engineConfig.GetImage(), false, true)
 	if err != nil {
 		return fmt.Errorf("could not open image %s: %w", l.engineConfig.GetImage(), err)
 	}
@@ -941,6 +1051,7 @@ func (l *Launcher) SetGPUConfig() error {
 	}
 
 	if l.cfg.Nvidia {
+		gpu.NvidiaCreateDevices()
 		// If nvccli was not enabled by flag or config, drop down to legacy binds immediately
 		if !l.engineConfig.File.UseNvCCLI && !l.cfg.NvCCLI {
 			if err := l.setNVLegacyConfig(); err != nil {
@@ -1036,6 +1147,33 @@ func (l *Launcher) setNvCCLIConfig() (err error) {
 
 	l.setWritableTmpfsFor("nvidia-container-cli")
 
+	// nvidia-container-cli stages the driver's own libraries, and the
+	// container's libraries directory precedes the directories it stages
+	// them into, so those are left to it, CUDA compatibility included. The
+	// rest of what nvliblist.conf names is bound as with --nv: the modules a
+	// program opens by path, the configuration files, and the libraries the
+	// CLI does not stage, such as the EGL platform libraries.
+	gpuConfFile := filepath.Join(buildcfg.APPTAINER_CONFDIR, "nvliblist.conf")
+	libs, _, files, err := gpu.NvidiaPaths(gpuConfFile)
+	if err != nil {
+		sylog.Warningf("While finding nv bind points: %v", err)
+		return nil
+	}
+	if !l.driverStagedByDevices(libs) {
+		files = append(files, paths.ModuleHostBinds(libs)...)
+	}
+	if len(files) > 0 {
+		l.engineConfig.AppendFilesPath(files...)
+	}
+	staged, err := gpu.NVCLILibraries()
+	if err != nil {
+		sylog.Warningf("Not binding the libraries nvliblist.conf names: %v", err)
+		return nil
+	}
+	if libs = paths.WithoutFiles(libs, staged); len(libs) > 0 {
+		l.engineConfig.AppendLibrariesPath(libs...)
+	}
+
 	return nil
 }
 
@@ -1069,6 +1207,9 @@ func (l *Launcher) setNVLegacyConfig() error {
 	if err != nil {
 		sylog.Warningf("While finding nv bind points: %v", err)
 	}
+	if !l.driverStagedByDevices(libs) {
+		files = append(files, paths.ModuleHostBinds(libs)...)
+	}
 	l.addGPUBinds(libs, bins, ipcs, files, "nv")
 
 	if l.cfg.Compat32 {
@@ -1081,6 +1222,38 @@ func (l *Launcher) setNVLegacyConfig() error {
 	}
 
 	return nil
+}
+
+// driverStagedByDevices reports whether a requested CDI device mounts one of
+// the driver libraries --nv resolved. Such a specification lays the driver
+// out at its host paths itself and links its modules from its hooks, which a
+// mount in a link's place would block, so the modules are left to it.
+func (l *Launcher) driverStagedByDevices(libs []string) bool {
+	if len(l.cfg.Devices) == 0 {
+		return false
+	}
+	var spec specs.Spec
+	if err := cdi.AddCdiDevices(&spec, l.cfg.Devices, l.cfg.CdiDirs); err != nil {
+		sylog.Debugf("CDI device resolution deferred to the engine: %s", err)
+		return false
+	}
+	mounts, _ := cdi.GetCdiMounts(&spec)
+	staged := make(map[string]struct{}, len(mounts))
+	for _, mount := range mounts {
+		source, _, _ := strings.Cut(mount, ":")
+		if source, err := filepath.EvalSymlinks(source); err == nil {
+			staged[source] = struct{}{}
+		}
+	}
+	for _, lib := range libs {
+		lib, _, _ = strings.Cut(lib, ":")
+		if lib, err := filepath.EvalSymlinks(lib); err == nil {
+			if _, ok := staged[lib]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // setRocmConfig sets up EngineConfig entries for ROCm GPU configuration via direct binds of configured bins/libs.
@@ -1411,8 +1584,10 @@ func (l *Launcher) prepareImage(_ context.Context, insideUserNs bool, image stri
 			l.engineConfig.SetImage(imageDir)
 			l.engineConfig.SetDeleteTempDir(rootfsDir)
 			l.generator.SetProcessEnvWithPrefixes(env.ApptainerPrefixes, "CONTAINER", imageDir)
-			// if '--disable-cache' flag, then remove original SIF after converting to sandbox
-			if l.cfg.CacheDisabled {
+			// Only remove temporary images pulled with caching disabled.
+			// Local images must be preserved, even with --disable-cache.
+			isURI, _ := uri.IsValid(l.engineConfig.GetImageArg())
+			if l.cfg.CacheDisabled && isURI {
 				sylog.Debugf("Removing tmp image: %s", image)
 				err := os.Remove(image)
 				if err != nil {
@@ -1541,7 +1716,7 @@ func hidepidProc() bool {
 // tempDir. If the unsquashfs binary is not located, the binary at unsquashfsPath is used. It is
 // the caller's responsibility to remove rootfsDir when no longer needed.
 func convertImage(filename string, unsquashfsPath string, tmpDir string) (rootfsDir string, imageDir string, err error) {
-	img, err := imgutil.Init(filename, false)
+	img, err := imgutil.Init(filename, false, true)
 	if err != nil {
 		return "", "", fmt.Errorf("could not open image %s: %s", filename, err)
 	}
@@ -1605,7 +1780,7 @@ func convertImage(filename string, unsquashfsPath string, tmpDir string) (rootfs
 	}
 
 	// extract root filesystem
-	if err := s.ExtractAll(reader, imageDir); err != nil {
+	if err := s.ExtractAll(reader, imageDir, false); err != nil {
 		return "", "", fmt.Errorf("root filesystem extraction failed: %s", err)
 	}
 
