@@ -208,7 +208,7 @@ jobs:
 
         tar -C "${WORK}" -xf "${TARBALL}" --use-compress-program=zstd
         "${WORK}/apptainer/bin/apptainer" pull "${WORK}/alpine.sif" docker://alpine:3.20
-        (cd "${WORK}" && find apptainer -type f -exec sh -c 'file -b "$(uname -m).tar.zst" | grep -q "^ELF.*dynamically linked"' _ {} \; -print) >"${WORK}/elfs"
+        (cd "${WORK}" && find apptainer -type f -exec sh -c 'file -b "${1}" | grep -q "^ELF.*dynamically linked"' _ {} \; -print) >"${WORK}/elfs"
 
         docker run -d --name "${NAME}" -v "${WORK}:/work:ro" "${IMAGE}" sleep infinity >/dev/null
         docker exec "${NAME}" sh -c 'echo "tester:x:1001:1001::/home/tester:/bin/sh" >>/etc/passwd && echo "tester:x:1001:" >>/etc/group && mkdir -p /home/tester && chown 1001:1001 /home/tester && if [ ! -e /etc/localtime ]; then touch /etc/localtime; fi'
